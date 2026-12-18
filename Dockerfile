@@ -1,17 +1,18 @@
-# Use an official lightweight Python image
+# Builds the GeoServer MCP server from this repository's source.
 FROM python:3.10-slim
 
-ENV VIRTUAL_ENV=/opt/venv
-
-# Install pip packages and system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl gcc build-essential \
-    && python -m venv $VIRTUAL_ENV \
-    && $VIRTUAL_ENV/bin/pip install geoserver-mcp 
-
-# Set path to use venv binaries
+ENV VIRTUAL_ENV=/opt/venv \
+    PYTHONUNBUFFERED=1
+RUN python -m venv $VIRTUAL_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-# Use ENTRYPOINT and CMD to allow dynamic arguments
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN pip install --no-cache-dir .
+
+# Connection settings come from environment variables:
+#   GEOSERVER_URL, GEOSERVER_USER, GEOSERVER_PASSWORD (optional: GEOSERVER_STORAGE_PATH)
+# e.g. docker run -i --rm -e GEOSERVER_URL=... -e GEOSERVER_USER=... -e GEOSERVER_PASSWORD=... geoserver-mcp
+# Extra CLI flags (e.g. --debug) can be appended after the image name.
 ENTRYPOINT ["geoserver-mcp"]
-CMD ["--url", "${GEOSERVER_URL}", "--user", "${GEOSERVER_USER}", "--password", "${GEOSERVER_PASSWORD}", "--debug"]

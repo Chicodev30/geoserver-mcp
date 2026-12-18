@@ -122,11 +122,10 @@ The Docker installation is the quickest and most isolated way to run the GeoServ
 - Environments where you want to avoid Python dependencies
 - Consistent deployment across different systems
 
-1. Run geoserver-mcp:
+1. Build the image from this repository:
 
 ```bash
-docker pull mahdin75/geoserver-mcp
-docker run -d mahdin75/geoserver-mcp
+docker build -t geoserver-mcp .
 ```
 
 2. Configure the clients:
@@ -144,19 +143,23 @@ If you are using Cursor, Create `.cursor/mcp.json`
         "-i",
         "--rm",
         "-e",
-        "GEOSERVER_URL=http://localhost:8080/geoserver",
+        "GEOSERVER_URL=http://host.docker.internal:8080/geoserver",
         "-e",
         "GEOSERVER_USER=admin",
         "-e",
         "GEOSERVER_PASSWORD=geoserver",
-        "-p",
-        "8080:8080",
-        "mahdin75/geoserver-mcp"
+        "geoserver-mcp"
       ]
     }
   }
 }
 ```
+
+Notes:
+
+- The server talks to the client over stdin/stdout (`-i`), so no port needs to be published.
+- From inside the container, `localhost` is the container itself; use `host.docker.internal` for a GeoServer running on your machine, or its real URL for a remote one.
+- Do not put a trailing `/` at the end of `GEOSERVER_URL`.
 
 ### 🛠️ Installation (pip)
 
@@ -508,6 +511,11 @@ Resource endpoints provide direct access to GeoServer resources via a URI patter
 | `list_layers`     | List layers in GeoServer, optionally filtered by workspace |
 | `create_layer`    | Create a new layer in GeoServer                            |
 | `delete_resource` | Delete a resource from GeoServer (generic)                 |
+| `get_layer_title` | Get the title and abstract of a layer (not its name)       |
+| `set_layer_title` | Change the title (and optionally abstract) of a layer; supports `dry_run` |
+| `set_layer_titles` | Bulk title change for many layers; preview by default (`dry_run=true`) |
+
+`set_layer_title` / `set_layer_titles` only change the title/abstract of the layer's resource (feature type, coverage, ...). The layer name, store and source table are left untouched. Layers can be given as `workspace` + `layer` or as a qualified `workspace:layer`.
 
 ### 🧩 Layer Group Management
 
@@ -540,7 +548,7 @@ Resource endpoints provide direct access to GeoServer resources via a URI patter
 | `query_features`               | Query features from a vector layer using CQL filter |
 | `publish_featurestore`         | Publish an existing featurestore                    |
 | `publish_featurestore_sqlview` | Publish a featurestore using a SQL view definition  |
-| `edit_featuretype`             | Edit the settings of a feature type in a store      |
+| `edit_featuretype`             | Edit title, abstract or keywords of a feature type  |
 | `get_featuretypes`             | List all feature types in a given store             |
 | `get_feature_attribute`        | Get feature attribute schema/details                |
 

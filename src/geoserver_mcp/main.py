@@ -913,21 +913,47 @@ def publish_featurestore_sqlview(workspace: str, store_name: str, params: dict, 
     return geo.publish_featurestore_sqlview(store_name, workspace, params, sqlview_params)
 
 @mcp.tool()
-def edit_featuretype(workspace: str, store_name: str, featuretype: str, **kwargs) -> dict:
-    """Edit the settings of a feature type in a store.
-    
+def edit_featuretype(workspace: str, store_name: str, featuretype: str,
+                     title: Optional[str] = None, abstract: Optional[str] = None,
+                     keywords: Optional[List[str]] = None, recalculate: Optional[str] = None) -> dict:
+    """Edit the title, abstract and/or keywords of a feature type in a store.
+
+    Only the fields you pass are changed; the name and native table are kept.
+
     Args:
         workspace (str): Workspace containing store.
         store_name (str): Store name.
         featuretype (str): Feature type to modify.
-        **kwargs: Any updatable featuretype attributes.
+        title (str, optional): New title.
+        abstract (str, optional): New abstract.
+        keywords (list of str, optional): New keyword list (replaces the current one).
+        recalculate (str, optional): '', 'nativebbox' or 'nativebbox,latlonbbox'.
     Returns:
-        dict: API update result.
+        dict: Fields sent and status.
     """
-    geo = get_geoserver()
-    if geo is None:
-        raise ValueError("Not connected to GeoServer")
-    return geo.edit_featuretype(featuretype, store_name, workspace, **kwargs)
+    from urllib.parse import quote
+
+    body: Dict[str, Any] = {}
+    if title is not None:
+        body["title"] = title
+    if abstract is not None:
+        body["abstract"] = abstract
+    if keywords is not None:
+        body["keywords"] = {"string": list(keywords)}
+    if not body and recalculate is None:
+        raise ValueError("Nothing to change: pass title, abstract, keywords or recalculate")
+    base, session = _rest_session()
+    url = "{}/rest/workspaces/{}/datastores/{}/featuretypes/{}".format(
+        base, quote(workspace, safe=""), quote(store_name, safe=""), quote(featuretype, safe=""))
+    params = {"recalculate": recalculate} if recalculate is not None else None
+    r = session.put(
+        url,
+        params=params,
+        data=json.dumps({"featureType": body}, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    _rest_check(r, f"Updating feature type {workspace}:{featuretype}")
+    return {"status": "updated", "featuretype": f"{workspace}:{featuretype}", "changed": body}
 
 @mcp.tool()
 def get_featuretypes(workspace: str, store_name: str) -> list:
@@ -1223,6 +1249,191 @@ def style_outline_only_xml(color: str, width: float, geom_type: str = 'polygon')
     """
     return Style.outline_only_xml(color, width, geom_type)
 
+# ---------------------------------------------------------------------------
+# Layer metadata (title / abstract) editing
+#
+# These tools talk to the GeoServer REST API directly with JSON so that
+# non-ASCII titles (e.g. "Número de Lote") are sent as UTF-8 and special
+# characters are escaped correctly. They only change the fields you pass;
+# the layer *name*, store and native table are never touched.
+# ---------------------------------------------------------------------------
+
+def _rest_session():
+    """Return (base_url, requests.Session) authenticated with the configured credentials."""
+    import requests
+
+    base = os.environ.get("GEOSERVER_URL", "http://localhost:8080/geoserver").rstrip("/")
+    session = requests.Session()
+    session.auth = (
+        os.environ.get("GEOSERVER_USER", "admin"),
+        os.environ.get("GEOSERVER_PASSWORD", "geoserver"),
+    )
+    session.headers.update({"Accept": "application/json"})
+    return base, session
+
+
+def _rest_check(response, what: str):
+    if response.status_code >= 400:
+        body = response.text[:300].replace("\n", " ")
+        raise ValueError(f"{what} failed: HTTP {response.status_code} - {body}")
+
+
+def _split_layer(workspace: Optional[str], layer: str):
+    """Accept either (workspace, layer) or a qualified 'workspace:layer'."""
+    if ":" in layer:
+        ws, name = layer.split(":", 1)
+        if workspace and workspace != ws:
+            raise ValueError(f"Layer '{layer}' is qualified with workspace '{ws}', but workspace '{workspace}' was given")
+        return ws, name
+    if not workspace:
+        raise ValueError("workspace is required when the layer name is not qualified as 'workspace:layer'")
+    return workspace, layer
+
+
+def _resolve_layer_resource(base: str, session, workspace: str, layer: str):
+    """Find the resource (featureType / coverage / wmsLayer / ...) behind a published layer.
+
+    Returns (resource_kind, resource_url_without_extension, resource_dict).
+    """
+    from urllib.parse import quote
+
+    qualified = quote(f"{workspace}:{layer}", safe="")
+    r = session.get(f"{base}/rest/layers/{qualified}.json")
+    _rest_check(r, f"Reading layer {workspace}:{layer}")
+    res = r.json()["layer"]["resource"]
+    kind = res["@class"]  # featureType, coverage, wmsLayer, wmtsLayer
+    href = res["href"]
+    r = session.get(href)
+    _rest_check(r, f"Reading {kind} of {workspace}:{layer}")
+    url = href[:-5] if href.endswith(".json") else href
+    return kind, url, r.json()[kind]
+
+
+def _update_layer_metadata(workspace: Optional[str], layer: str, title: Optional[str],
+                           abstract: Optional[str], dry_run: bool) -> Dict[str, Any]:
+    ws, name = _split_layer(workspace, layer)
+    if title is None and abstract is None:
+        raise ValueError("Nothing to change: pass title and/or abstract")
+    base, session = _rest_session()
+    kind, url, current = _resolve_layer_resource(base, session, ws, name)
+
+    changes: Dict[str, Any] = {}
+    before: Dict[str, Any] = {}
+    if title is not None:
+        title = title.strip()
+        if not title:
+            raise ValueError("title must not be empty")
+        before["title"] = current.get("title")
+        if current.get("title") != title:
+            changes["title"] = title
+    if abstract is not None:
+        before["abstract"] = current.get("abstract")
+        if current.get("abstract") != abstract:
+            changes["abstract"] = abstract
+
+    result = {
+        "layer": f"{ws}:{name}",
+        "resource_type": kind,
+        "before": before,
+        "after": {**before, **changes},
+        "changed": bool(changes),
+        "dry_run": dry_run,
+    }
+    if not changes or dry_run:
+        result["status"] = "unchanged" if not changes else "preview"
+        return result
+
+    r = session.put(
+        url,
+        data=json.dumps({kind: changes}, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    _rest_check(r, f"Updating {kind} of {ws}:{name}")
+    result["status"] = "updated"
+    return result
+
+
+@mcp.tool()
+def get_layer_title(workspace: str, layer: str) -> Dict[str, Any]:
+    """Get the title and abstract of a published layer (not its name).
+
+    Args:
+        workspace: Workspace of the layer. May be empty if layer is given as 'workspace:layer'.
+        layer: Layer name, e.g. 'bf_numlote' or 'smf:bf_numlote'.
+
+    Returns:
+        Dict with layer, resource_type, name, title and abstract.
+    """
+    ws, name = _split_layer(workspace or None, layer)
+    base, session = _rest_session()
+    kind, _, current = _resolve_layer_resource(base, session, ws, name)
+    return {
+        "layer": f"{ws}:{name}",
+        "resource_type": kind,
+        "name": current.get("name"),
+        "native_name": current.get("nativeName"),
+        "title": current.get("title"),
+        "abstract": current.get("abstract"),
+    }
+
+
+@mcp.tool()
+def set_layer_title(workspace: str, layer: str, title: str,
+                    abstract: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
+    """Change the TITLE (and optionally the abstract) of a published layer.
+
+    Only the title/abstract of the underlying resource (feature type, coverage, ...)
+    is changed. The layer name, store and source table stay exactly as they are.
+
+    Args:
+        workspace: Workspace of the layer. May be empty if layer is given as 'workspace:layer'.
+        layer: Layer name, e.g. 'bf_numlote' or 'smf:bf_numlote'.
+        title: New human-readable title, e.g. 'Número de Lote em Loteamento Aero'.
+        abstract: Optional new abstract/description. Omit to keep the current one.
+        dry_run: If true, only report what would change without writing anything.
+
+    Returns:
+        Dict with before/after values and status ('updated', 'unchanged' or 'preview').
+    """
+    return _update_layer_metadata(workspace or None, layer, title, abstract, dry_run)
+
+
+@mcp.tool()
+def set_layer_titles(items: List[Dict[str, str]], dry_run: bool = True) -> Dict[str, Any]:
+    """Change the titles of many layers at once (bulk version of set_layer_title).
+
+    Runs as a preview by default: call it first with dry_run=true, show the
+    before/after list, and only then call it again with dry_run=false.
+    One failing layer does not stop the others.
+
+    Args:
+        items: List of objects like {"layer": "smf:bf_numlote", "title": "Número de Lote em Loteamento Aero"}.
+               "abstract" is optional. "workspace" may be given separately instead of 'ws:layer'.
+        dry_run: Preview only (default true). Set false to write the changes.
+
+    Returns:
+        Dict with a per-layer result list and counts by status.
+    """
+    results = []
+    for item in items:
+        layer = (item.get("layer") or "").strip()
+        try:
+            results.append(_update_layer_metadata(
+                (item.get("workspace") or "").strip() or None,
+                layer,
+                item.get("title"),
+                item.get("abstract"),
+                dry_run,
+            ))
+        except Exception as e:
+            logger.error(f"Error updating title of {layer}: {e}")
+            results.append({"layer": layer, "status": "error", "error": str(e)})
+    summary: Dict[str, int] = {}
+    for r in results:
+        summary[r["status"]] = summary.get(r["status"], 0) + 1
+    return {"dry_run": dry_run, "summary": summary, "results": results}
+
+
 def resolve_storage_path(path):
     """Return absolute file path considering storage root if set."""
     base = os.environ.get("GEOSERVER_STORAGE_PATH", "")
@@ -1260,8 +1471,8 @@ def main():
     
     try:
         # Start the MCP server
-        print("Starting MCP server...")
-        print(f"Connecting to GeoServer at {os.environ.get('GEOSERVER_URL', 'http://localhost:8080/geoserver')}")
+        print("Starting MCP server...", file=sys.stderr)
+        print(f"Connecting to GeoServer at {os.environ.get('GEOSERVER_URL', 'http://localhost:8080/geoserver')}", file=sys.stderr)
         mcp.run()
     except KeyboardInterrupt:
         logger.info("Server stopped by user")
@@ -1270,4 +1481,4 @@ def main():
         sys.exit(1)
 
 if __name__ == "__main__":
-    main() 
+    main() 
